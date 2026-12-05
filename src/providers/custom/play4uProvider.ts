@@ -127,6 +127,9 @@ const parseCard = ($: cheerio.CheerioAPI, el: any) => {
   const year = Number(String(card.attr('data-year') || link.find('.poster-sub').text().match(/\b(?:19|20)\d{2}\b/)?.[0] || '0')) || undefined;
   const poster = String(link.find('img').attr('src') || '').trim();
   if (!href || !title) return null;
+  const languages = card.find('.badge-langs .badge-lang').toArray()
+    .map((node) => $(node).text().trim().toUpperCase())
+    .filter(Boolean);
   // Play4u uses different badge classes depending on the title/template.
   // Read the visible non-language badge as a fallback so every TV card keeps
   // the same badge Play4u shows, not only cards using .badge-new-ep.
@@ -144,6 +147,9 @@ const parseCard = ($: cheerio.CheerioAPI, el: any) => {
     image: poster,
     poster,
     type: href.includes('/series/') ? 'tv' : 'movie',
+    languages: [...new Set(languages)],
+    audioLanguages: [...new Set(languages)],
+    audioLabel: languages.join(' · '),
     latestLabel: episodeLabel || seasonLabel || '',
     latestKind: episodeLabel ? 'episode' : (seasonLabel ? 'season' : ''),
   };

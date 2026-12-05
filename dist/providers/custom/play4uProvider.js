@@ -156,6 +156,7 @@ const parseCard = ($, el) => {
   const poster = String(link.find("img").attr("src") || "").trim();
   if (!href || !title)
     return null;
+  const languages = card.find(".badge-langs .badge-lang").toArray().map((node) => $(node).text().trim().toUpperCase()).filter(Boolean);
   const badgeText = String(card.find(".poster-badges .badge-chip").toArray().map((node) => $(node).text().trim()).find((text) => text && !/^(?:[a-z]{2,3})(?:\s*[·,]\s*[a-z]{2,3})*$/i.test(text)) || "").trim();
   const episodeLabel = String(card.find(".badge-new-ep").first().text() || "").trim() || (/^S\d+\s*EP\d+$/i.test(badgeText) ? badgeText : "");
   const seasonLabel = String(card.find(".badge-season").first().text() || "").trim() || (badgeText && !episodeLabel ? badgeText : "");
@@ -168,6 +169,9 @@ const parseCard = ($, el) => {
     image: poster,
     poster,
     type: href.includes("/series/") ? "tv" : "movie",
+    languages: [...new Set(languages)],
+    audioLanguages: [...new Set(languages)],
+    audioLabel: languages.join(" \xB7 "),
     latestLabel: episodeLabel || seasonLabel || "",
     latestKind: episodeLabel ? "episode" : seasonLabel ? "season" : ""
   };
