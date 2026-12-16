@@ -4,7 +4,7 @@ import vm from 'vm';
 import { createDecipheriv } from 'crypto';
 import { extractPlaybackWithPlaywright, getCachedHlsManifest, setCachedHlsManifest, acquireSharedBrowser, releaseSharedBrowser } from '../../utils/browserRuntimeExtractor';
 
-let BASE_URL = 'https://new15.hdhub4u.cl';
+let BASE_URL = 'https://new18.hdhub4u.cl';
 let baseUrlExpiresAt = 0;
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -1141,7 +1141,7 @@ const preferBrowserCompatibleCdn = (result: any): any => {
   const score = (source: any) => {
     const url = String(source?.url || '').toLowerCase();
     if (url.includes('/hlsmod/p16-ad-site-sign-sg.tiktokcdn.com')) return -100;
-    return url.includes('/v4/') ? 90 : url.includes('acek-cdn.com') ? 100 : url.includes('hdstream4u.com') ? 80 : url.includes('morencius.com') ? 50 : 0;
+    return url.includes('/v4/') ? 90 : url.includes('hdstream4u.com') ? 100 : url.includes('acek-cdn.com') ? 80 : url.includes('morencius.com') ? 50 : 0;
   };
   const sources = sourcesWithDirectHubstreamV4.filter((source: any) => !/https?:\/\/[^/]*\.97bf1\.com(?:\/|$)/i.test(String(source?.url || '')));
   return { ...result, sources: [...(sources.length ? sources : result.sources)].sort((a, b) => score(b) - score(a)) };
@@ -2220,7 +2220,10 @@ export class HdStream4uProvider {
         .sort((a: any, b: any) => {
           const score = (source: any) => {
             const value = String(source?.url || '').toLowerCase();
-            return value.includes('acek-cdn.com') ? 100 : value.includes('hdstream4u.com') ? 80 : value.includes('morencius.com') ? 50 : 0;
+            // The direct HDStream mirror consistently starts faster than the
+            // acek CDN on cold playback. Prefer it so HLS does not wait on a
+            // 15–40 second first-segment response from acek.
+            return value.includes('hdstream4u.com') ? 100 : value.includes('acek-cdn.com') ? 80 : value.includes('morencius.com') ? 50 : 0;
           };
           return score(b) - score(a);
         }),

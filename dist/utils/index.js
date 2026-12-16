@@ -450,9 +450,11 @@ const routes = async (fastify, options) => {
       const looksLikeM3u8 = pathLower.endsWith(".m3u8") || pathLower.includes("playlist") || queryLower.includes(".m3u8");
       const looksLikeMediaSegment = /\.(ts|m4s|m4v|mp4|aac|mp3)(\?|$)/i.test(pathLower) || queryLower.includes(".m4s") || queryLower.includes(".ts");
       const isSwiftstreamOppaiMedia = /(^|\.)swiftstream\.top$/i.test(target.hostname) && /\/proxy\/oppai\//i.test(target.pathname);
+      const isArchiveMedia = /(^|\.)archive\.org$/i.test(target.hostname) && /\.(?:mkv|mp4|webm|mov)(?:$|\?)/i.test(target.pathname);
+      const rangeWindowBytes = isArchiveMedia ? 16 * 1024 * 1024 : 4 * 1024 * 1024;
       const boundedRange = incomingRange.replace(/^bytes=(\d+)-\s*$/i, (_match, start) => {
         const first = Number(start);
-        return Number.isSafeInteger(first) && first >= 0 ? `bytes=${first}-${first + 4 * 1024 * 1024 - 1}` : incomingRange;
+        return Number.isSafeInteger(first) && first >= 0 ? `bytes=${first}-${first + rangeWindowBytes - 1}` : incomingRange;
       });
       const upstreamRange = boundedRange || (isSwiftstreamOppaiMedia ? "bytes=0-" : "");
       let refererForRequest = referer || `${target.protocol}//${target.host}/`;
@@ -655,7 +657,7 @@ const routes = async (fastify, options) => {
         const shouldProxyManifestUris = (() => {
           const host = target.hostname.toLowerCase();
           const ref = referer.toLowerCase();
-          return /(^|\.)(as-cdn\d+|z\d+|as2|as-api)\.(top|pro|ac|xyz|link|click|net|cc|org)$/i.test(
+          return host === "archive.org" || /(^|\.)(as-cdn\d+|z\d+|as2|as-api)\.(top|pro|ac|xyz|link|click|net|cc|org)$/i.test(
             host
           ) || host.includes("animesalt") || host.includes("swiftstream") || host.includes("sprintcdn") || host.includes("r66nv9ed") || ref.includes("swiftstream") || ref.includes("animesalt") || ref.includes("flixhq") || ref.includes("vidking") || ref.includes("megacloud") || ref.includes("upcloud") || ref.includes("vidcloud");
         })();

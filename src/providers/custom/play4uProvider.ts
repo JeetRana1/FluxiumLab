@@ -1,6 +1,6 @@
 import * as cheerio from 'cheerio';
 import axios from 'axios';
-import { HdStream4uProvider } from './hdstream4uProvider';
+import { createHash } from 'node:crypto';
 import { getProxyCandidates, toAxiosProxyOptions } from '../../utils/outboundProxy';
 
 const BASE_URL = 'https://play4u.org';
@@ -47,6 +47,91 @@ const decodePlay4uStream = (token: string) => {
     decoded += String.fromCharCode(bytes[i] ^ key.charCodeAt(i % key.length));
   }
   return /^https?:\/\/[^"'\\\s]+/i.test(decoded) ? decoded : '';
+};
+
+// Play4u currently encrypts the real HLS URL in the `k` bootstrap payload.
+// This mirrors the small client-side decoder used by Play4u: find the
+// proof-of-work nonce, derive a SHA-256 keystream, then apply the returned
+// JSON patches to the page payload.
+const PLAY4U_STREAM_SEED = 'f7329be5140bfa12d1865b74cb5b39a310bf83344e86a977dce89065d549f926';
+const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
+const sha256 = (value: Buffer) => createHash('sha256').update(value).digest();
+
+const applyPlay4uPatches = (payload: any, patches: any) => {
+  if (!Array.isArray(patches)) return payload;
+  const envelope: any = { p: payload, c: {} };
+  for (const patch of patches) {
+    if (!Array.isArray(patch) || !Array.isArray(patch[0]) || patch[0].length < 2) continue;
+    const path = patch[0];
+    let target = envelope;
+    for (let index = 0; index < path.length - 1; index += 1) {
+      const key = path[index];
+      if (target == null || !(key in target)) {
+        target = null;
+        break;
+      }
+      target = target[key];
+    }
+    if (target != null) target[path[path.length - 1]] = patch[1];
+  }
+  return envelope.p;
+};
+
+const decryptPlay4uBootstrap = (payload: any) => {
+  const seal = payload?.k;
+  if (!seal?.s || !seal?.c || !seal?.b) return payload;
+  const maxNonce = Number(seal.m);
+  if (!Number.isSafeInteger(maxNonce) || maxNonce < 0 || maxNonce > 2_000_000) return payload;
+
+  let nonce = -1;
+  const target = String(seal.c).toLowerCase();
+  for (let candidate = 0; candidate <= maxNonce; candidate += 1) {
+    if (sha256Hex(`${seal.s}${candidate}`) === target) {
+      nonce = candidate;
+      break;
+    }
+  }
+  if (nonce < 0) return payload;
+
+  const streamSeed = sha256(Buffer.from(`${seal.s}:${nonce}:${PLAY4U_STREAM_SEED}`));
+  const encoded = String(seal.b).replace(/-/g, '+').replace(/_/g, '/');
+  const encrypted = Buffer.from(encoded, 'base64');
+  const decrypted = Buffer.alloc(encrypted.length);
+  for (let offset = 0; offset < encrypted.length; offset += 32) {
+    const block = offset / 32;
+    const counter = Buffer.from([
+      block >>> 24,
+      (block >>> 16) & 0xff,
+      (block >>> 8) & 0xff,
+      block & 0xff,
+    ]);
+    const keyStream = sha256(Buffer.concat([streamSeed, counter]));
+    const length = Math.min(32, encrypted.length - offset);
+    for (let index = 0; index < length; index += 1) {
+      decrypted[offset + index] = encrypted[offset + index] ^ keyStream[index];
+    }
+  }
+
+  try {
+    const patches = JSON.parse(decrypted.toString('utf8'));
+    const cleanPayload = { ...payload };
+    delete cleanPayload.k;
+    return applyPlay4uPatches(cleanPayload, patches);
+  } catch {
+    return payload;
+  }
+};
+
+const parsePlay4uBootstrap = (html: string) => {
+  const match = String(html || '').match(
+    /window\.__PA_PLAY__\s*=\s*(\{[\s\S]*?\})\s*;/i,
+  );
+  if (!match?.[1]) return null;
+  try {
+    return JSON.parse(match[1]);
+  } catch {
+    return null;
+  }
 };
 const extractPlay4uSkipSegments = (html: string) => {
   const match = String(html || '').match(/window\.__PA_SKIP__\s*=\s*(\{[\s\S]*?\})\s*;/i);
@@ -315,19 +400,35 @@ export class Play4uProvider {
   }
 
   static async fetchSources(episodeId: string, server = 'play4u') {
-    // Play4u's current watch pages expose the working PlayDrive player in
-    // __PA_PLAY__. The old HDStream resolver can return a stale neopulse
-    // document instead of an HLS manifest, which causes HLS.js to fail.
+    // Play4u's current watch pages expose an encrypted direct HLS URL in
+    // __PA_PLAY__. Decode it server-side so the local player never needs an
+    // iframe or the site's anti-devtool page.
     if (/play4u\.org\/(?:watch|series)\//i.test(String(episodeId))) {
       try {
         const html = await fetchPage(episodeId);
-        const streamMatch = html.match(/["'](?:m3u8_url|video_url)["']\s*:\s*["'](pa!~[^"']+)["']/i);
-        const directStream = decodePlay4uStream(streamMatch?.[1] || '');
-        if (directStream) {
+        const bootstrap = parsePlay4uBootstrap(html);
+        const resolved = decryptPlay4uBootstrap(bootstrap);
+        const directValue = String(
+          resolved?.item?.video_url
+            || resolved?.streams?.find((stream: any) => stream?.m3u8_url)?.m3u8_url
+            || '',
+        ).trim();
+        const directStream = decodePlay4uStream(directValue) || directValue;
+        const directUrl = (() => {
+          try {
+            const parsed = new URL(directStream);
+            return parsed.protocol === 'https:' && /\/range\//i.test(parsed.pathname)
+              ? parsed.href
+              : '';
+          } catch {
+            return '';
+          }
+        })();
+        if (directUrl) {
           const skipSegments = extractPlay4uSkipSegments(html);
           let subtitles: Array<{ url: string; src: string; label: string; srclang: string; provider: string; referer: string }> = [];
           try {
-            const manifest = String((await axios.get(directStream, {
+            const manifest = String((await axios.get(directUrl, {
               headers: { ...headers, Referer: episodeId },
               timeout: 10000,
             })).data || '');
@@ -335,7 +436,7 @@ export class Play4uProvider {
               /#EXT-X-MEDIA:TYPE=SUBTITLES[^#]*?NAME="([^"]+)"[^#]*?LANGUAGE="([^"]*)"[^#]*?URI="([^"]+)"/gi,
             )];
             subtitles = await Promise.all(subtitlePlaylists.map(async (match) => {
-              const playlistUrl = new URL(match[3], directStream).href;
+              const playlistUrl = new URL(match[3], directUrl).href;
               let src = playlistUrl;
               try {
                 const playlist = String((await axios.get(playlistUrl, {
@@ -363,21 +464,16 @@ export class Play4uProvider {
           }
           return {
             headers: { Referer: episodeId, Origin: BASE_URL },
-            sources: [{ url: directStream, quality: 'auto', isM3U8: true, server: 'play4u' }],
+            sources: [{ url: directUrl, quality: 'auto', isM3U8: true, server: 'play4u' }],
             subtitles,
             skipSegments,
           };
         }
       } catch (_) {
-        // Fall through to the legacy resolver if the watch page is unavailable.
+        // Return no source below; do not silently substitute another provider.
       }
+      return { sources: [], subtitles: [] };
     }
-    const legacy = await HdStream4uProvider.fetchSources(episodeId, server);
-    try {
-      const skipSegments = extractPlay4uSkipSegments(await fetchPage(episodeId));
-      return skipSegments.length ? { ...legacy, skipSegments } : legacy;
-    } catch (_) {
-      return legacy;
-    }
+    return { sources: [], subtitles: [] };
   }
 }

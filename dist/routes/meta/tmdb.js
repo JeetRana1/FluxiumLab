@@ -878,7 +878,11 @@ const buildFlixhqTmdbInfo = async (request, id, type) => {
                       episode: epNo,
                       number: epNo,
                       title: ep?.name || `Episode ${epNo}`,
-                      season: seasonNo
+                      season: seasonNo,
+                      still_path: ep?.still_path || null,
+                      image: ep?.still_path ? `https://image.tmdb.org/t/p/original${ep.still_path}` : null,
+                      overview: ep?.overview || "",
+                      air_date: ep?.air_date || null
                     };
                   }) : [];
                   return { seasonNo, episodes };
@@ -1328,7 +1332,11 @@ const routes = async (fastify, options) => {
                   episode: epNo,
                   number: epNo,
                   title: ep?.name || `Episode ${epNo}`,
-                  season: seasonNo
+                  season: seasonNo,
+                  still_path: ep?.still_path || null,
+                  image: ep?.still_path ? `https://image.tmdb.org/t/p/original${ep.still_path}` : null,
+                  overview: ep?.overview || "",
+                  air_date: ep?.air_date || null
                 };
               }) : [];
               return { seasonNo, episodes };
@@ -1351,6 +1359,20 @@ const routes = async (fastify, options) => {
             return { ...s, episodes: bySeasonNo.get(seasonNo) || [] };
           });
         }
+        let releaseDate = res.data.release_date || res.data.first_air_date;
+        if (!isTv) {
+          try {
+            const releaseRes = await import_axios.default.get(
+              `https://api.themoviedb.org/3/movie/${encodeURIComponent(String(id))}/release_dates?api_key=${import_main.tmdbApi}`,
+              { headers: { "User-Agent": "Mozilla/5.0" }, timeout: 8e3 }
+            );
+            const usDates = releaseRes.data?.results?.find((entry) => String(entry?.iso_3166_1 || "").toUpperCase() === "US")?.release_dates;
+            const theatrical = Array.isArray(usDates) ? usDates.find((entry) => Number(entry?.type) === 3 && entry?.release_date) || usDates.find((entry) => entry?.release_date) : null;
+            if (theatrical?.release_date)
+              releaseDate = String(theatrical.release_date).slice(0, 10);
+          } catch {
+          }
+        }
         return {
           id: res.data?.id !== void 0 && res.data?.id !== null ? String(res.data.id) : String(id),
           title: res.data.title || res.data.name || "Unknown",
@@ -1360,7 +1382,7 @@ const routes = async (fastify, options) => {
           image: `https://image.tmdb.org/t/p/original${res.data.poster_path}`,
           cover: `https://image.tmdb.org/t/p/original${res.data.backdrop_path}`,
           status: res.data.status,
-          releaseDate: res.data.release_date || res.data.first_air_date,
+          releaseDate,
           runtime: normalizedRuntime,
           duration: normalizedRuntime,
           rating: res.data.vote_average,
@@ -1532,12 +1554,32 @@ const routes = async (fastify, options) => {
           delete info.similar;
           await attachBestTrailer(info, id, type);
           convertTmdbImagesToUrls(info);
+          if (String(type).toLowerCase() === "tv" && Array.isArray(info.seasons)) {
+            try {
+              const direct = await getDirectTmdbInfo(id, type, true);
+              const directSeasons = Array.isArray(direct?.seasons) ? direct.seasons : [];
+              info.seasons = info.seasons.map((season) => {
+                const directSeason = directSeasons.find((candidate) => Number(candidate?.season) === Number(season?.season));
+                if (!directSeason?.episodes?.length)
+                  return season;
+                const directByNo = new Map(directSeason.episodes.map((ep) => [Number(ep?.episode || ep?.number), ep]));
+                return {
+                  ...season,
+                  episodes: (Array.isArray(season.episodes) ? season.episodes : []).map((ep) => ({
+                    ...ep,
+                    ...directByNo.get(Number(ep?.episode || ep?.number)) || {}
+                  }))
+                };
+              });
+            } catch (_) {
+            }
+          }
         }
         return info;
       };
       let res = import_main.redis ? await import_cache.default.fetch(
         import_main.redis,
-        `tmdb:info:${type}:${id}:${provider || "default"}:trailer-v3`,
+        `tmdb:info:${type}:${id}:${provider || "default"}:trailer-v4-episode-art`,
         fetchInfo,
         import_main.REDIS_TTL
       ) : await fetchInfo();
@@ -1779,14 +1821,32 @@ const routes = async (fastify, options) => {
       const res = await import_axios.default.get(url, { headers: { "User-Agent": "Mozilla/5.0" } });
       if (res.data && Array.isArray(res.data.results)) {
         return {
-          results: res.data.results.filter((item) => item?.id !== void 0 && item?.id !== null).map((item) => ({
-            id: String(item.id),
-            title: item.title || item.name || "Unknown",
-            image: item.poster_path ? `https://image.tmdb.org/t/p/original${item.poster_path}` : null,
-            type: item.media_type || (type === "all" ? "movie" : type),
-            releaseDate: item.release_date || item.first_air_date,
-            rating: item.vote_average
-          })),
+          results: await Promise.all(
+            res.data.results.filter((item) => item?.id !== void 0 && item?.id !== null).map(async (item) => {
+              let releaseDate = item.release_date || item.first_air_date;
+              if ((item.media_type || type) === "movie" && releaseDate) {
+                try {
+                  const releaseRes = await import_axios.default.get(
+                    `https://api.themoviedb.org/3/movie/${item.id}/release_dates?api_key=${import_main.tmdbApi}`,
+                    { headers: { "User-Agent": "Mozilla/5.0" }, timeout: 5e3 }
+                  );
+                  const usDates = releaseRes.data?.results?.find((entry) => String(entry?.iso_3166_1 || "").toUpperCase() === "US")?.release_dates;
+                  const theatrical = Array.isArray(usDates) ? usDates.find((entry) => Number(entry?.type) === 3 && entry?.release_date) || usDates.find((entry) => entry?.release_date) : null;
+                  if (theatrical?.release_date)
+                    releaseDate = String(theatrical.release_date).slice(0, 10);
+                } catch {
+                }
+              }
+              return {
+                id: String(item.id),
+                title: item.title || item.name || "Unknown",
+                image: item.poster_path ? `https://image.tmdb.org/t/p/original${item.poster_path}` : null,
+                type: item.media_type || (type === "all" ? "movie" : type),
+                releaseDate,
+                rating: item.vote_average
+              };
+            })
+          ),
           page: res.data.page
         };
       }

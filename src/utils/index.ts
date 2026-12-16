@@ -429,14 +429,22 @@ const routes = async (fastify: FastifyInstance, options: RegisterOptions) => {
       const isSwiftstreamOppaiMedia =
         /(^|\.)swiftstream\.top$/i.test(target.hostname) &&
         /\/proxy\/oppai\//i.test(target.pathname);
+      const isArchiveMedia =
+        /(^|\.)archive\.org$/i.test(target.hostname) &&
+        /\.(?:mkv|mp4|webm|mov)(?:$|\?)/i.test(target.pathname);
       // Browsers commonly request `bytes=N-` for large direct files. Forwarding
       // that open-ended range makes some origins return the entire remaining
       // MKV, which stalls startup and causes overlapping retries. Bound it to a
-      // small window; the browser will request the next window when needed.
+      // a window; the browser will request the next window when needed. Archive
+      // VOD files are commonly several GB and native playback otherwise gets
+      // only 4 MB per request (often less than 15 seconds of 1080p video).
+      // Give Archive media a larger window so normal playback/seeks do not
+      // wait for a new upstream request every few seconds.
+      const rangeWindowBytes = isArchiveMedia ? 16 * 1024 * 1024 : 4 * 1024 * 1024;
       const boundedRange = incomingRange.replace(/^bytes=(\d+)-\s*$/i, (_match, start) => {
         const first = Number(start);
         return Number.isSafeInteger(first) && first >= 0
-          ? `bytes=${first}-${first + (4 * 1024 * 1024) - 1}`
+          ? `bytes=${first}-${first + rangeWindowBytes - 1}`
           : incomingRange;
       });
       const upstreamRange = boundedRange || (isSwiftstreamOppaiMedia ? 'bytes=0-' : '');
@@ -704,7 +712,8 @@ const routes = async (fastify: FastifyInstance, options: RegisterOptions) => {
         const shouldProxyManifestUris = (() => {
           const host = target.hostname.toLowerCase();
           const ref = referer.toLowerCase();
-          return (
+            return (
+            host === 'archive.org' ||
             /(^|\.)(as-cdn\d+|z\d+|as2|as-api)\.(top|pro|ac|xyz|link|click|net|cc|org)$/i.test(
               host,
             ) ||

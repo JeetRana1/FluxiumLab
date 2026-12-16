@@ -33,7 +33,7 @@ __export(play4uProvider_exports, {
 module.exports = __toCommonJS(play4uProvider_exports);
 var cheerio = __toESM(require("cheerio"));
 var import_axios = __toESM(require("axios"));
-var import_hdstream4uProvider = require("./hdstream4uProvider");
+var import_node_crypto = require("node:crypto");
 var import_outboundProxy = require("../../utils/outboundProxy");
 const BASE_URL = "https://play4u.org";
 const headers = {
@@ -76,6 +76,87 @@ const decodePlay4uStream = (token) => {
     decoded += String.fromCharCode(bytes[i] ^ key.charCodeAt(i % key.length));
   }
   return /^https?:\/\/[^"'\\\s]+/i.test(decoded) ? decoded : "";
+};
+const PLAY4U_STREAM_SEED = "f7329be5140bfa12d1865b74cb5b39a310bf83344e86a977dce89065d549f926";
+const sha256Hex = (value) => (0, import_node_crypto.createHash)("sha256").update(value).digest("hex");
+const sha256 = (value) => (0, import_node_crypto.createHash)("sha256").update(value).digest();
+const applyPlay4uPatches = (payload, patches) => {
+  if (!Array.isArray(patches))
+    return payload;
+  const envelope = { p: payload, c: {} };
+  for (const patch of patches) {
+    if (!Array.isArray(patch) || !Array.isArray(patch[0]) || patch[0].length < 2)
+      continue;
+    const path = patch[0];
+    let target = envelope;
+    for (let index = 0; index < path.length - 1; index += 1) {
+      const key = path[index];
+      if (target == null || !(key in target)) {
+        target = null;
+        break;
+      }
+      target = target[key];
+    }
+    if (target != null)
+      target[path[path.length - 1]] = patch[1];
+  }
+  return envelope.p;
+};
+const decryptPlay4uBootstrap = (payload) => {
+  const seal = payload?.k;
+  if (!seal?.s || !seal?.c || !seal?.b)
+    return payload;
+  const maxNonce = Number(seal.m);
+  if (!Number.isSafeInteger(maxNonce) || maxNonce < 0 || maxNonce > 2e6)
+    return payload;
+  let nonce = -1;
+  const target = String(seal.c).toLowerCase();
+  for (let candidate = 0; candidate <= maxNonce; candidate += 1) {
+    if (sha256Hex(`${seal.s}${candidate}`) === target) {
+      nonce = candidate;
+      break;
+    }
+  }
+  if (nonce < 0)
+    return payload;
+  const streamSeed = sha256(Buffer.from(`${seal.s}:${nonce}:${PLAY4U_STREAM_SEED}`));
+  const encoded = String(seal.b).replace(/-/g, "+").replace(/_/g, "/");
+  const encrypted = Buffer.from(encoded, "base64");
+  const decrypted = Buffer.alloc(encrypted.length);
+  for (let offset = 0; offset < encrypted.length; offset += 32) {
+    const block = offset / 32;
+    const counter = Buffer.from([
+      block >>> 24,
+      block >>> 16 & 255,
+      block >>> 8 & 255,
+      block & 255
+    ]);
+    const keyStream = sha256(Buffer.concat([streamSeed, counter]));
+    const length = Math.min(32, encrypted.length - offset);
+    for (let index = 0; index < length; index += 1) {
+      decrypted[offset + index] = encrypted[offset + index] ^ keyStream[index];
+    }
+  }
+  try {
+    const patches = JSON.parse(decrypted.toString("utf8"));
+    const cleanPayload = { ...payload };
+    delete cleanPayload.k;
+    return applyPlay4uPatches(cleanPayload, patches);
+  } catch {
+    return payload;
+  }
+};
+const parsePlay4uBootstrap = (html) => {
+  const match = String(html || "").match(
+    /window\.__PA_PLAY__\s*=\s*(\{[\s\S]*?\})\s*;/i
+  );
+  if (!match?.[1])
+    return null;
+  try {
+    return JSON.parse(match[1]);
+  } catch {
+    return null;
+  }
 };
 const extractPlay4uSkipSegments = (html) => {
   const match = String(html || "").match(/window\.__PA_SKIP__\s*=\s*(\{[\s\S]*?\})\s*;/i);
@@ -343,13 +424,25 @@ class Play4uProvider {
     if (/play4u\.org\/(?:watch|series)\//i.test(String(episodeId))) {
       try {
         const html = await fetchPage(episodeId);
-        const streamMatch = html.match(/["'](?:m3u8_url|video_url)["']\s*:\s*["'](pa!~[^"']+)["']/i);
-        const directStream = decodePlay4uStream(streamMatch?.[1] || "");
-        if (directStream) {
+        const bootstrap = parsePlay4uBootstrap(html);
+        const resolved = decryptPlay4uBootstrap(bootstrap);
+        const directValue = String(
+          resolved?.item?.video_url || resolved?.streams?.find((stream) => stream?.m3u8_url)?.m3u8_url || ""
+        ).trim();
+        const directStream = decodePlay4uStream(directValue) || directValue;
+        const directUrl = (() => {
+          try {
+            const parsed = new URL(directStream);
+            return parsed.protocol === "https:" && /\/range\//i.test(parsed.pathname) ? parsed.href : "";
+          } catch {
+            return "";
+          }
+        })();
+        if (directUrl) {
           const skipSegments = extractPlay4uSkipSegments(html);
           let subtitles = [];
           try {
-            const manifest = String((await import_axios.default.get(directStream, {
+            const manifest = String((await import_axios.default.get(directUrl, {
               headers: { ...headers, Referer: episodeId },
               timeout: 1e4
             })).data || "");
@@ -357,7 +450,7 @@ class Play4uProvider {
               /#EXT-X-MEDIA:TYPE=SUBTITLES[^#]*?NAME="([^"]+)"[^#]*?LANGUAGE="([^"]*)"[^#]*?URI="([^"]+)"/gi
             )];
             subtitles = await Promise.all(subtitlePlaylists.map(async (match) => {
-              const playlistUrl = new URL(match[3], directStream).href;
+              const playlistUrl = new URL(match[3], directUrl).href;
               let src = playlistUrl;
               try {
                 const playlist = String((await import_axios.default.get(playlistUrl, {
@@ -382,21 +475,16 @@ class Play4uProvider {
           }
           return {
             headers: { Referer: episodeId, Origin: BASE_URL },
-            sources: [{ url: directStream, quality: "auto", isM3U8: true, server: "play4u" }],
+            sources: [{ url: directUrl, quality: "auto", isM3U8: true, server: "play4u" }],
             subtitles,
             skipSegments
           };
         }
       } catch (_) {
       }
+      return { sources: [], subtitles: [] };
     }
-    const legacy = await import_hdstream4uProvider.HdStream4uProvider.fetchSources(episodeId, server);
-    try {
-      const skipSegments = extractPlay4uSkipSegments(await fetchPage(episodeId));
-      return skipSegments.length ? { ...legacy, skipSegments } : legacy;
-    } catch (_) {
-      return legacy;
-    }
+    return { sources: [], subtitles: [] };
   }
 }
 // Annotate the CommonJS export names for ESM import in node:
